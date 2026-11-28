@@ -53,10 +53,14 @@ class TransformerDecoderLayerOptimal(nn.Module):
             state['activation'] = torch.nn.functional.relu
         super(TransformerDecoderLayerOptimal, self).__setstate__(state)
 
+    @property
+    def self_attn(self):  # torch>=2.1 nn.TransformerDecoder reads layers[0].self_attn.batch_first; property keeps state_dict unchanged
+        return self.multihead_attn
+
     def forward(self, tgt: Tensor, memory: Tensor, tgt_mask: Optional[Tensor] = None,
                 memory_mask: Optional[Tensor] = None,
                 tgt_key_padding_mask: Optional[Tensor] = None,
-                memory_key_padding_mask: Optional[Tensor] = None) -> Tensor:
+                memory_key_padding_mask: Optional[Tensor] = None, **kwargs) -> Tensor:  # kwargs: tgt_is_causal/memory_is_causal (torch>=2.0)
         tgt = tgt + self.dropout1(tgt)
         tgt = self.norm1(tgt)
         tgt2 = self.multihead_attn(tgt, memory, memory)[0]

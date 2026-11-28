@@ -348,10 +348,10 @@ class GET_OPT_SCHED:
         base_scheduler = lr_scheduler.OneCycleLR(
             self.optimizer,
             max_lr=[self.backbone_lr, self.head_lr, self.logic_layers_lr],  # ✅ CHANGED: Logic layers start at 0
-            total_steps=self.total_steps,
+            total_steps=self.total_steps + 1,  # +1: StagedLR.__init__ steps the base scheduler once -> crash on the very last batch
             epochs=self.num_epochs,
             steps_per_epoch=self.steps_per_epoch,
-            pct_start=self.warm_up_epochs / self.num_epochs, #0.035
+            pct_start=min(self.warm_up_epochs / self.num_epochs, 0.3),  # must be <=1; short runs (num_epoch <= warm-up) crashed
             anneal_strategy='cos',
             cycle_momentum=True,
             base_momentum=0.85,

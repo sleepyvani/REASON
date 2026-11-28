@@ -20,7 +20,7 @@ def valid_crop_resize(data_numpy,valid_frame_num,p_interval,window):
         data = data_numpy[:, begin+bias:end-bias, :, :]# center_crop
         cropped_length = data.shape[1]
     else:
-        p = np.random.rand(1)*(p_interval[1]-p_interval[0])+p_interval[0]
+        p = np.random.rand()*(p_interval[1]-p_interval[0])+p_interval[0]  # scalar: NumPy 2 rejects int() on 1-elem arrays
         cropped_length = np.minimum(np.maximum(int(np.floor(valid_size*p)),64), valid_size)# constraint cropped_length lower bound as 64
         bias = np.random.randint(0,valid_size-cropped_length+1)
         data = data_numpy[:, begin+bias:begin+bias+cropped_length, :, :]

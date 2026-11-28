@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+work_dir/
+wandb/
+*.pt
+*.pth
+*.zip
+REASON.pdf
+# data: keep the CTR-GCN preprocessing scripts, ignore raw/generated data
+data/*
+!data/ntu/
+!data/ntu120/
+data/*/raw_data/
+data/*/denoised_data/
+*.npz
+*.npy
+*.pkl

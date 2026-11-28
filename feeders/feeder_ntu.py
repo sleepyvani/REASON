@@ -51,7 +51,7 @@ def custom_collate_fn(batch):
 class Feeder(Dataset):
     def __init__(self, data_path, label_path=None, p_interval=1, split='train', random_choose=False, random_shift=False,
                  random_move=False, random_rot=False, window_size=-1, normalization=False, debug=False, use_mmap=False,
-                 bone=False, vel=False, concepts_csv=None, remove_null_concept=True):
+                 bone=False, vel=False, concepts_csv=None, remove_null_concept=True, mmap_dir=None):
         """
         NTU Dataset Feeder with efficient prompt generation in workers.
         
@@ -71,6 +71,7 @@ class Feeder(Dataset):
         self.window_size = window_size
         self.normalization = normalization
         self.use_mmap = use_mmap
+        self.mmap_dir = mmap_dir
         self.p_interval = p_interval
         self.random_rot = random_rot
         self.bone = bone
@@ -87,11 +88,11 @@ class Feeder(Dataset):
         # Load skeleton data
         npz_data = np.load(self.data_path)
         if self.split == 'train':
-            self.data = npz_data['x_train']
+            self.data = self._load_x('x_train', npz_data)
             self.label = np.where(npz_data['y_train'] > 0)[1]
             self.sample_name = ['train_' + str(i) for i in range(len(self.data))]
         elif self.split == 'test':
-            self.data = npz_data['x_test']
+            self.data = self._load_x('x_test', npz_data)
             self.label = np.where(npz_data['y_test'] > 0)[1]
             self.sample_name = ['test_' + str(i) for i in range(len(self.data))]
         else:
@@ -106,6 +107,22 @@ class Feeder(Dataset):
         else:
             raise ValueError("concepts_csv must be provided...")
         self.get_concepts_prelims()
+
+    def _load_x(self, key, npz_data):
+        """use_mmap: copy the array out of the .npz once into <mmap_dir>/<name>_<key>.npy, then memory-map it.
+        NTU120 x_train/x_test are ~10GB each -- too big for Colab/Kaggle RAM."""
+        if not self.use_mmap:
+            return npz_data[key]
+        import os, shutil, zipfile
+        d = self.mmap_dir or os.path.dirname(os.path.abspath(self.data_path))
+        os.makedirs(d, exist_ok=True)
+        npy = os.path.join(d, f"{Path(self.data_path).stem}_{key}.npy")
+        if not os.path.exists(npy):
+            print(f"[feeder] extracting {key} -> {npy} (one-time)")
+            with zipfile.ZipFile(self.data_path) as z, z.open(key + '.npy') as src, open(npy + '.tmp', 'wb') as dst:
+                shutil.copyfileobj(src, dst, 64 << 20)  # z.open also inflates savez_compressed members
+            os.replace(npy + '.tmp', npy)
+        return np.load(npy, mmap_mode='r')
 
     def get_concepts_prelims(self):
         """

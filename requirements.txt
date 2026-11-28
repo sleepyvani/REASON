@@ -1,0 +1,23 @@
+# PyTorch (CUDA) is installed separately:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+torch>=2.4.0
+torchvision
+numpy
+pandas
+PyYAML
+tqdm
+wandb
+transformers
+timm
+huggingface_hub
+accelerate
+peft
+torchmetrics
+scikit-learn
+matplotlib
+einops
+Pillow
+# CLIP tokenizer deps (clip/ uses pkg_resources, removed in setuptools>=81)
+ftfy
+regex
+setuptools<81

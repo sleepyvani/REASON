@@ -1,7 +1,9 @@
 #!/usr/bin/env python
 import os
+import sys
 
-os.chdir(os.path.dirname(__file__))
+sys.stdout.reconfigure(encoding='utf-8', errors='replace')  # emoji logs crash cp1252 consoles on Windows
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
 os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 import yaml
@@ -44,9 +46,20 @@ def init_seed(seed):
 
 
 class Trainer:
-    def __init__(self, config_path):
+    def __init__(self, config_path, work_dir=None, batch_size=None, num_epoch=None, resume=False, save_interval=None, gcn_lr=None):
         with open(config_path, 'r') as f:
             self.args = yaml.safe_load(f)
+        if work_dir:
+            self.args['work_dir'] = work_dir
+        if batch_size:
+            self.args['batch_size'] = self.args['test_batch_size'] = batch_size
+        if num_epoch:
+            self.args['num_epoch'] = num_epoch
+        if gcn_lr is not None:
+            self.args['gcn_lr'] = gcn_lr
+        if save_interval is not None:
+            self.args['save_interval'] = save_interval
+        self.resume = resume
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         init_seed(self.args.get('seed', 1))
@@ -86,7 +99,7 @@ class Trainer:
         '''
         # self.backbone_lr = 1e-5  # Small LR for pre-trained models
         self.clip_lr = 1e-5 # 5e-5 5e-4
-        self.gcn_lr = 1e-5 #0.02 0.05
+        self.gcn_lr = float(self.args.get('gcn_lr', 1e-5))  # paper: 1e-5 (fine-tuning a PRETRAINED encoder); use ~1e-3 when training from scratch
         self.head_lr = 1e-4 #1e-3 # Larger LR for new layers
         self.logic_layers_lr = 1e-4  # Start with 0 LR for logic layers
         self.use_concept_refiner = self.args['use_concept_refiner']
@@ -536,15 +549,11 @@ class Trainer:
 
         return action_top1, overall_exact
 
-    def save_checkpoint(self, epoch, is_best=False):
+    def save_checkpoint(self, epoch, is_best=False, periodic=True):
         """Save model checkpoint."""
-        ckpt = self.work_dir / f"checkpoint_epoch_{epoch}.pth"
-        torch.save({
-            'epoch': epoch,
-            'model_state': self.model.state_dict(),
-            # 'optimizer_state': self.optimizer.state_dict(),
-            # 'scheduler_state': self.scheduler.state_dict(),
-        }, ckpt)
+        if periodic:
+            torch.save({'epoch': epoch, 'model_state': self.model.state_dict()},
+                       self.work_dir / f"checkpoint_epoch_{epoch}.pth")
         
         if is_best:
             best_path = self.work_dir / "best_model.pth"
@@ -566,6 +575,21 @@ class Trainer:
         
         start_epoch = int(self.args.get('start_epoch', 0))
         num_epochs = int(self.args.get('num_epoch', 110))
+        last_path = self.work_dir / "last.pth"
+        if self.resume and last_path.exists():  # survive Colab/Kaggle disconnects
+            ck = torch.load(last_path, map_location=self.device, weights_only=False)
+            self.model.load_state_dict(ck['model_state'])
+            self.optimizer.load_state_dict(ck['optimizer_state'])
+            base = self.scheduler.base_scheduler
+            if ck['scheduler_state']['base_scheduler'].get('total_steps') == base.total_steps:
+                self.scheduler.load_state_dict(ck['scheduler_state'])
+            else:  # num_epoch/batch size changed (e.g. extending 20 -> 40 epochs): keep new schedule, jump to position
+                base.last_epoch = (ck['epoch'] + 1) * self.steps_per_epoch
+                print("⚠️  schedule length changed since last run -> LR schedule re-planned for the new num_epoch")
+            self.scaler.load_state_dict(ck['scaler_state'])
+            self.best_acc, self.best_epoch, self.current_exact = ck['best_acc'], ck['best_epoch'], ck['current_exact']
+            start_epoch = ck['epoch'] + 1
+            print(f"🔁 Resumed from {last_path} -> continuing at epoch {start_epoch}")
 
         for epoch in range(start_epoch, num_epochs):
             t0 = time.time()
@@ -583,9 +607,18 @@ class Trainer:
                     self.best_epoch = epoch
                     self.current_exact = overall_exact
                 
-                if (epoch + 1) % int(self.args.get('save_interval', 2)) == 0 or is_best:
-                    self.save_checkpoint(epoch, is_best=is_best)
-            
+                interval = int(self.args.get('save_interval', 2))
+                periodic = interval > 0 and (epoch + 1) % interval == 0
+                if periodic or is_best:
+                    self.save_checkpoint(epoch, is_best=is_best, periodic=periodic)
+            torch.save({'epoch': epoch, 'model_state': self.model.state_dict(),
+                        'optimizer_state': self.optimizer.state_dict(),
+                        'scheduler_state': self.scheduler.state_dict(),
+                        'scaler_state': self.scaler.state_dict(), 'best_acc': self.best_acc,
+                        'best_epoch': self.best_epoch, 'current_exact': self.current_exact},
+                       self.work_dir / "last.pth.tmp")
+            os.replace(self.work_dir / "last.pth.tmp", last_path)  # atomic: a disconnect mid-write can't corrupt it
+
             t1 = time.time()
             print(f"⏱️  Epoch {epoch} done in {t1 - t0:.1f}s. Best Action Acc {self.best_acc:.2f}%  concept acc. ({self.current_exact:.2f}%) (epoch {self.best_epoch})\n")
             
@@ -610,11 +643,25 @@ class Trainer:
 
 def main():
     """Main entry point."""
-    cfg = os.path.join(os.path.dirname(__file__), 'config', 'xset', 'config_skeleton_crl_jm.yaml')
+    import argparse
+    p = argparse.ArgumentParser()
+    p.add_argument('--config', default=os.path.join('config', 'xset', 'config_skeleton_crl_jm.yaml'))
+    p.add_argument('--work-dir', default=None, help='overrides work_dir in config')
+    p.add_argument('--device', default=None, help='GPU id, e.g. 0')
+    p.add_argument('--batch-size', type=int, default=None, help='overrides batch_size/test_batch_size (164 needs ~48GB VRAM)')
+    p.add_argument('--num-epoch', type=int, default=None, help='overrides num_epoch')
+    p.add_argument('--gcn-lr', type=float, default=None, help='encoder LR (default 1e-5 = paper, assumes pretrained Hyper-GCN)')
+    p.add_argument('--resume', action='store_true', help='continue from <work_dir>/last.pth if present')
+    p.add_argument('--save-interval', type=int, default=None, help='keep checkpoint_epoch_N every N epochs; 0 = only last.pth + best_model.pth')
+    a = p.parse_args()
+    if a.device is not None:  # CUDA is lazily initialised, so this still takes effect
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(a.device)
+    cfg = a.config
     print(30*'=')
     print(f"Using config file: {cfg}")
     print(30*'~')
-    trainer = Trainer(cfg)
+    trainer = Trainer(cfg, work_dir=a.work_dir, batch_size=a.batch_size, num_epoch=a.num_epoch,
+                      resume=a.resume, save_interval=a.save_interval, gcn_lr=a.gcn_lr)
     trainer.train()
 
 if __name__ == '__main__':

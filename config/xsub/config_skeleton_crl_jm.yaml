@@ -1,14 +1,14 @@
 # Skeleton CRL Training Configuration
 
 # WandB configuration
-use_wandb: True
+use_wandb: False  # set True after `wandb login`
 wandb_project: SkeletonACLv5
 wandb_entity: null  # Set to your WandB username
 wandb_name: v5exp8_2
 #v7_exp2_adamw_mld64_2way_0.1cont_rmsn_oldBIN # skeleton_acl_xsub_run1_ASM-SGD-noAug-Dual #-fc2-sgd-steplr-aug-78concep
 
 # Work directory
-work_dir: /mnt/ssd/Talha/scal/work_dir/v5exp8_2
+work_dir: ./work_dir/ntu120/xsub/joint_vel
 #v7_exp2_adamw_mld64_2way_0.1cont_rmsn_oldBIN # skeleton_crl_ntu_xsub_ASM-noAug-Dual #-fc2-sgd-steplr-aug-78concep
 
 # Phase
@@ -44,10 +44,10 @@ show_topk: [1, 5]
 
 model: hgcn.hypergcn_large.Model
 model_args:
-  pretrain_chkpt: /data_hdd/talha/nsai/scal/hgcn/hgcn_l_jm.pt
+  pretrain_chkpt: pretrained/hgcn/hgcn_l_jm.pt
   num_class: 120
-  spatial_concepts: 52 # 53 # concepts to be predicted by GCN
-  temporal_concepts: 26 # 27
+  spatial_concepts: 53  # 52 spatial + 1 interaction
+  temporal_concepts: 21
   num_point: 25
   num_person: 2
   hyper_joints: 3
@@ -67,11 +67,11 @@ logic_model:
 
 # Feeder
 feeder: feeders.feeder_ntu.Feeder
-num_worker: 24
+num_worker: 0  # Windows workers each copy the ~20GB NTU120 arrays -> RAM OOM on 32GB
 
 train_feeder_args:
-  data_path: /data_hdd/talha/nsai/GAP/data/ntu120/NTU120_CSub.npz
-  concepts_csv: /data_hdd/talha/nsai/scal/feeders/ntu_rgbd_spatial_temporal.csv
+  data_path: data/ntu120/NTU120_CSub.npz
+  concepts_csv: concepts/ntu_rgbd_60_120.csv
   split: train
   random_choose: False
   random_shift: False
@@ -84,11 +84,11 @@ train_feeder_args:
   use_mmap: False
   bone: False
   vel: True
-  remove_null_concept: True
+  remove_null_concept: False
 
 test_feeder_args:
-  data_path: /data_hdd/talha/nsai/GAP/data/ntu120/NTU120_CSub.npz
-  concepts_csv: /data_hdd/talha/nsai/scal/feeders/ntu_rgbd_spatial_temporal.csv
+  data_path: data/ntu120/NTU120_CSub.npz
+  concepts_csv: concepts/ntu_rgbd_60_120.csv
   split: test
   window_size: 64
   p_interval: [0.95]
@@ -96,7 +96,7 @@ test_feeder_args:
   vel: True
   debug: False
   use_mmap: False
-  remove_null_concept: True
+  remove_null_concept: False
 
 # =============================================================================
 # OPTIMIZATION PARAMETERS 
@@ -168,7 +168,7 @@ lora_args:
   position: all
   r: 16
   root_path: ''
-  save_path: /data_hdd/talha/nsai/GAP/work_dir/lora/
+  save_path: ./work_dir/lora/
   seed: 1
   shots: 16
 

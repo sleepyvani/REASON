@@ -18,8 +18,9 @@ from hgcn.hypergcn_large import Model
 from loralib.utils import apply_lora, mark_only_lora_as_trainable
 
 from model.multi_pos_clip import MultiPositiveClipLoss, MultiPositiveClipConfig
-from model.twowayloss import TwoWayLoss
-from model.losses import AsymmetricLoss, AsymmetricLossOptimized
+# twowayloss.py / losses.py are not shipped; only used in commented-out code below.
+# from model.twowayloss import TwoWayLoss
+# from model.losses import AsymmetricLoss, AsymmetricLossOptimized
 from model.crl.components import ConceptLogicLayers
 from model.ml_decoder import MLDecoder
 
@@ -28,11 +29,13 @@ class DivergenceLoss(nn.Module):
         super(DivergenceLoss, self).__init__()
         self.relu = nn.ReLU()
 
+    @torch.autocast('cuda', enabled=False)  # fp16: 1e-8 underflows to 0 and hyper_joint starts at zeros -> 0/0 = NaN
     def forward(self, x):
         V, C = x[0].size()
         loss = 0
 
         for i in x:
+            i = i.float()
             norm = torch.norm(i, dim=-1, keepdim=True, p=2)
             norm = norm @ norm.T
             loss_i = i @ i.T
@@ -57,7 +60,8 @@ class DivergenceLoss(nn.Module):
 
 # chkpt = '/mnt/ssd/Talha/scal/runs-110-34650.pt'
 # chkpt = '/data_hdd/talha/nsai/scal/hgcn/hgcn-runs-122-120048.pt'
-chkpt_clip = '/data_hdd/talha/nsai/GAP/work_dir/ntu120_exp13/csub/lst_joint/runs-text_encoder-110-34650.pt'
+# LoRA-tuned CLIP text encoder (from the authors' GAP run); not released with the repo.
+chkpt_clip = 'pretrained/clip_lora/runs-text_encoder-110-34650.pt'
 
 # skeleton_model.load_state_dict(torch.load(chkpt))
 # %%
@@ -76,14 +80,16 @@ class GCN_Encoder(nn.Module):
         self.skeleton_model = Model(**model_args)
         
         # Load checkpoint
-        state_dict = torch.load(self.checkpoint_path, map_location='cpu')
-        self.skeleton_model.load_state_dict(state_dict)
+        if self.checkpoint_path and os.path.exists(self.checkpoint_path):
+            self.skeleton_model.load_state_dict(torch.load(self.checkpoint_path, map_location='cpu'))
+            print(f" Loaded Hyper Graph GCN encoder from: {self.checkpoint_path}")
+        else:  # authors' Hyper-GCN checkpoint is unreleased -> single-stage training from random init
+            print(f"!!! WARNING: Hyper-GCN checkpoint '{self.checkpoint_path}' not found -> training encoder FROM SCRATCH")
         
         # freeze all parameters
         # for param in self.skeleton_model.parameters():
         #     param.requires_grad = False
         print(30*'-')
-        print(f" Loaded Hyper Graph GCN encoder from: {self.checkpoint_path}")
         print(f"   Total parameters: {sum(p.numel() for p in self.parameters()):,}")
         print(f"   Trainable parameters: {sum(p.numel() for p in self.parameters() if p.requires_grad):,}")
         print(30*'-')
@@ -120,8 +126,10 @@ class Text_Encoder(nn.Module):
         clip_model = TextCLIP(clip_model)
         
         self.text_encoder[self.lora_args.backbone] = clip_model # text encoder that accepts tokenized text input
-        if not self.full_finetune:
+        if not self.full_finetune and os.path.exists(checkpoint_path):
             self.text_encoder.load_state_dict(torch.load(checkpoint_path, map_location=device))
+        elif not self.full_finetune:  # unreleased -> OpenAI CLIP weights + fresh LoRA (B=0, so starts as plain CLIP)
+            print(f"!!! WARNING: CLIP-LoRA checkpoint '{checkpoint_path}' not found -> fresh LoRA on OpenAI CLIP")
         self.text_encoder.to(device)
         
         print(30*'-')
@@ -180,6 +188,7 @@ class SkeletonACL_CLIP_Logic(nn.Module):
     def __init__(self, cfg, device):
         super(SkeletonACL_CLIP_Logic, self).__init__()
         self.args = SimpleNamespace(**cfg)
+        self.args.model_args = dict(self.args.model_args)  # keys are deleted below; don't mutate the Trainer's config
         self.device = device
         self.lora_args = SimpleNamespace(**self.args.lora_args)
         self.logic_args = SimpleNamespace(**self.args.logic_model)
@@ -267,7 +276,8 @@ class SkeletonACL_CLIP_Logic(nn.Module):
         print('L2 weight for logic layers:', self.logic_args.l2_weight)
     def _parse_prompts(self, batch_prompts_by_part):
         all_prompts = batch_prompts_by_part['full_body'] + batch_prompts_by_part['temporal']
-        indices_to_remove = [50, 65] # 53
+        # must mirror Feeder(remove_null_concept): the shipped 74-concept CSV has no null columns
+        indices_to_remove = [50, 65] if self.args.train_feeder_args.get('remove_null_concept', True) else []
 
         for i in sorted(indices_to_remove, reverse=True):
             all_prompts.pop(i)
