@@ -67,10 +67,10 @@ logic_model:
 
 # Feeder
 feeder: feeders.feeder_ntu.Feeder
-num_worker: 0  # Windows workers each copy the ~20GB NTU120 arrays -> RAM OOM on 32GB
+num_worker: 4  # Windows workers reopen read-only memory maps
 
 train_feeder_args:
-  data_path: data/ntu120/NTU120_CSet.npz
+  data_path: D:/KLTN_Huy/data/ntu120/NTU120_CSet.npz
   concepts_csv: concepts/ntu_rgbd_60_120.csv
   split: train
   random_choose: False
@@ -81,13 +81,14 @@ train_feeder_args:
   p_interval: [0.5, 1]
   normalization: False
   debug: False
-  use_mmap: False
+  use_mmap: True
+  mmap_dir: data/cache
   bone: False
   vel: False
   remove_null_concept: False
 
 test_feeder_args:
-  data_path: data/ntu120/NTU120_CSet.npz
+  data_path: D:/KLTN_Huy/data/ntu120/NTU120_CSet.npz
   concepts_csv: concepts/ntu_rgbd_60_120.csv
   split: test
   window_size: 64
@@ -95,7 +96,8 @@ test_feeder_args:
   bone: False
   vel: False
   debug: False
-  use_mmap: False
+  use_mmap: True
+  mmap_dir: data/cache
   remove_null_concept: False
 
 # =============================================================================
@@ -127,10 +129,10 @@ crl_lr: 5.0e-5
 crl_min_lr: 1.0e-6
 
 # Training schedule
-batch_size: 164
-test_batch_size: 164
+batch_size: 128
+test_batch_size: 128
 start_epoch: 0
-num_epoch: 100 # 140
+num_epoch: 100
 warm_up_epoch: 5
 warm_up_epoch_logic: 15
 logic_lr_type: cosine
@@ -183,3 +185,8 @@ body_parts: ['head', 'hand', 'arm', 'hip', 'leg', 'foot', 'full_body']
 #   leg: 9 #14
 #   foot: 7 #14
 #   full_body: 52
+use_amp: True
+
+amp_dtype: bfloat16
+
+gcn_lr: 1.0e-3

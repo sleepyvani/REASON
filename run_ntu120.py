@@ -1,60 +1,163 @@
-"""One command: check raw NTU120 skeletons -> preprocess (skips finished steps) -> train REASON, logging every epoch.
+"""Train REASON using an existing local NTU120 dataset (no downloads).
 
-    .venv/Scripts/python run_ntu120.py --split xset --stream joint_vel --epochs 10
+    conda run -n reason python run_ntu120.py --data-dir D:/KLTN_Huy/data/ntu120
+    conda run -n reason python run_ntu120.py --data-dir D:/KLTN_Huy/data/ntu120 --check-only
 """
-import argparse, glob, os, subprocess, sys, time
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import zipfile
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-PY = sys.executable
-CFG = {'joint': 'config_skeleton_crl.yaml', 'bone': 'config_skeleton_crl_b.yaml',
-       'joint_vel': 'config_skeleton_crl_jm.yaml', 'bone_vel': 'config_skeleton_crl_bm.yaml'}
-RAW = {'nturgb+d_skeletons': 56880, 'nturgb+d_skeletons120': 57600}  # S001-S017 / S018-S032 file counts
+import numpy as np
+import yaml
 
-p = argparse.ArgumentParser()
-p.add_argument('--split', choices=['xset', 'xsub'], default='xset')
-p.add_argument('--stream', choices=list(CFG), default='joint_vel')
-p.add_argument('--epochs', type=int, default=None, help='default: num_epoch from config (200)')
-p.add_argument('--batch-size', type=int, default=32, help='32 ~ 5GB VRAM (fits 8GB); paper used 164 on 48GB')
-a = p.parse_args()
+ROOT = Path(__file__).resolve().parent
+CFG = {
+    'joint': 'config_skeleton_crl.yaml',
+    'bone': 'config_skeleton_crl_b.yaml',
+    'joint_vel': 'config_skeleton_crl_jm.yaml',
+    'bone_vel': 'config_skeleton_crl_bm.yaml',
+}
+DATA_FILES = {'xset': 'NTU120_CSet.npz', 'xsub': 'NTU120_CSub.npz'}
 
-d120 = os.path.join(ROOT, 'data', 'ntu120')
-have_npz = all(os.path.exists(os.path.join(d120, f)) for f in ('NTU120_CSet.npz', 'NTU120_CSub.npz'))
-if have_npz:
-    print('[data] data/ntu120/NTU120_CSet.npz + NTU120_CSub.npz present -> skipping raw check & preprocessing')
 
-# 1. raw data
-for d, expected in ({} if have_npz else RAW).items():
-    n = len(glob.glob(os.path.join(ROOT, 'data', 'nturgbd_raw', d, '*.skeleton')))
-    print(f'[raw] data/nturgbd_raw/{d}: {n} .skeleton files (expected {expected})')
-    if n == 0:
-        sys.exit(f'Missing raw skeletons in data/nturgbd_raw/{d} -- unzip the NTU zip there.')
-    if n < expected:
-        print('      WARNING: fewer files than the official release; preprocessing will stop at the first missing one.')
+def positive_int(value):
+    value = int(value)
+    if value < 1:
+        raise argparse.ArgumentTypeError('must be at least 1')
+    return value
 
-# 2. preprocessing (CTR-GCN pipeline), each step skipped if its output exists
-steps = [('get_raw_skes_data.py', 'raw_data/raw_skes_data.pkl'),
-         ('get_raw_denoised_data.py', 'denoised_data/raw_denoised_joints.pkl'),
-         ('seq_transformation.py', 'NTU120_CSub.npz')]
-for script, out in steps:
-    if os.path.exists(os.path.join(d120, out)):
-        print(f'[prep] {script}: done already ({out})')
-        continue
-    print(f'[prep] running {script} ...'); t = time.time()
-    subprocess.run([PY, script], cwd=d120, check=True)
-    print(f'[prep] {script} finished in {(time.time() - t) / 60:.1f} min')
 
-# 3. train, tee stdout to work_dir/train_log.txt
-work_dir = os.path.join('work_dir', 'ntu120', a.split, a.stream)
-os.makedirs(os.path.join(ROOT, work_dir), exist_ok=True)
-cmd = [PY, '-u', 'main.py', '--config', os.path.join('config', a.split, CFG[a.stream]),
-       '--work-dir', work_dir, '--batch-size', str(a.batch_size)]
-if a.epochs:
-    cmd += ['--num-epoch', str(a.epochs)]
-log_path = os.path.join(ROOT, work_dir, 'train_log.txt')
-print('[train]', ' '.join(cmd), '\n[train] log ->', log_path)
-with open(log_path, 'a', encoding='utf-8') as log:
-    proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, encoding='utf-8', errors='replace')
-    for line in proc.stdout:
-        sys.stdout.write(line); log.write(line); log.flush()
-sys.exit(proc.wait())
+def local_path(value):
+    path = Path(value).expanduser()
+    return (ROOT / path).resolve() if not path.is_absolute() else path.resolve()
+
+
+def check_dataset(path):
+    """Read array headers only; do not load the ~20 GB dataset into RAM."""
+    if not path.is_file():
+        raise FileNotFoundError(
+            f'Local dataset not found: {path}\n'
+            'Use --data-dir <folder containing NTU120_*.npz> or --data-path <file.npz>. '
+            'Raw skeletons can be prepared separately using data/ntu120/*.py.'
+        )
+    shapes = {}
+    with zipfile.ZipFile(path) as archive:
+        for key in ('x_train', 'y_train', 'x_test', 'y_test'):
+            with archive.open(key + '.npy') as member:
+                version = np.lib.format.read_magic(member)
+                readers = {(1, 0): np.lib.format.read_array_header_1_0,
+                           (2, 0): np.lib.format.read_array_header_2_0}
+                if version not in readers:
+                    raise ValueError(f'{key}: unsupported NPY version {version}')
+                shape, _, dtype = readers[version](member)
+            if dtype.hasobject:
+                raise ValueError(f'{key}: object arrays are unsupported')
+            shapes[key] = shape
+            print(f'[data] {key}: shape={shape}, dtype={dtype}')
+    for split in ('train', 'test'):
+        x, y = shapes['x_' + split], shapes['y_' + split]
+        if len(x) != 3 or x[0] < 1 or x[1] < 1 or x[2] != 150:
+            raise ValueError(f'x_{split}: expected (N, T, 150), got {x}')
+        if y != (x[0], 120):
+            raise ValueError(f'y_{split}: expected ({x[0]}, 120), got {y}')
+    return shapes
+
+
+def build_config(args, data_path):
+    with (ROOT / 'config' / args.split / CFG[args.stream]).open(encoding='utf-8') as f:
+        cfg = yaml.safe_load(f)
+    cfg['work_dir'] = str(local_path(args.work_dir or f'work_dir/ntu120/{args.split}/{args.stream}'))
+    cfg['batch_size'] = cfg['test_batch_size'] = args.batch_size
+    cfg['num_worker'] = getattr(args, 'num_workers', 4)
+    cfg['use_amp'] = True
+    cfg['amp_dtype'] = 'bfloat16'
+    for key in ('train_feeder_args', 'test_feeder_args'):
+        cfg[key].update(data_path=str(data_path), use_mmap=True,
+                        mmap_dir=str(local_path(args.mmap_dir)))
+        cfg[key]['concepts_csv'] = str(local_path(cfg[key]['concepts_csv']))
+    if args.epochs is not None:
+        cfg['num_epoch'] = args.epochs
+    if args.gcn_lr is not None:
+        cfg['gcn_lr'] = args.gcn_lr
+    if args.save_interval is not None:
+        cfg['save_interval'] = args.save_interval
+    return cfg
+
+
+def main(argv=None):
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--split', choices=DATA_FILES, default='xset')
+    parser.add_argument('--stream', choices=CFG, default='joint_vel')
+    data = parser.add_mutually_exclusive_group()
+    data.add_argument('--data-dir', default=os.environ.get('REASON_DATA_DIR', str(ROOT / 'data' / 'ntu120')),
+                      help='local folder containing processed NPZ files; also settable via REASON_DATA_DIR')
+    data.add_argument('--data-path', help='explicit local NPZ file for the chosen split')
+    parser.add_argument('--mmap-dir', default='data/cache', help='local cache used only for compressed NPZ arrays')
+    parser.add_argument('--work-dir', help='output directory (default: work_dir/ntu120/<split>/<stream>)')
+    parser.add_argument('--epochs', type=positive_int, default=100, help='total training epochs (default: 100)')
+    parser.add_argument('--batch-size', type=positive_int, default=128)
+    parser.add_argument('--num-workers', type=int, default=4, help='data-loader workers (Windows spawn supported)')
+    parser.add_argument('--gcn-lr', type=float, help='encoder LR; e.g. 1e-3 without a pretrained encoder')
+    parser.add_argument('--device', default='0', help='CUDA GPU id')
+    parser.add_argument('--resume', action='store_true', help='resume from work_dir/last.pth')
+    parser.add_argument('--save-interval', type=int, help='checkpoint interval; 0 saves only last/best')
+    parser.add_argument('--check-only', action='store_true', help='validate local data/config without training or writing files')
+    args = parser.parse_args(argv)
+    if args.num_workers < 0:
+        parser.error('--num-workers must be at least 0')
+    if args.gcn_lr is not None and not args.gcn_lr > 0:
+        parser.error('--gcn-lr must be positive')
+    if args.save_interval is not None and args.save_interval < 0:
+        parser.error('--save-interval must be at least 0')
+    data_path = local_path(args.data_path) if args.data_path else local_path(args.data_dir) / DATA_FILES[args.split]
+    try:
+        shapes = check_dataset(data_path)
+        cfg = build_config(args, data_path)
+        if shapes['x_train'][0] < args.batch_size:
+            raise ValueError('--batch-size exceeds training samples (drop_last=True)')
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+        parser.exit(1, f'[error] {exc}\n')
+    print(f'[data] local dataset: {data_path}; skipping all raw checks and preprocessing')
+    print(f'[config] split={args.split}, stream={args.stream}, batch={args.batch_size}, memory-map=True')
+    checkpoint = cfg['model_args'].get('pretrain_chkpt')
+    if not checkpoint or not local_path(checkpoint).is_file():
+        print('[model] Hyper-GCN checkpoint unavailable: encoder will train from scratch; consider --gcn-lr 1e-3')
+    print(f'[train] output: {cfg["work_dir"]}', flush=True)
+    if args.check_only:
+        print('[check] OK. No data was downloaded, preprocessed, or copied.')
+        return 0
+
+    work_dir = Path(cfg['work_dir'])
+    work_dir.mkdir(parents=True, exist_ok=True)
+    config_path = work_dir / 'local_config.yaml'
+    with config_path.open('w', encoding='utf-8') as f:
+        yaml.safe_dump(cfg, f, sort_keys=False)
+    cmd = [sys.executable, '-u', str(ROOT / 'main.py'), '--config', str(config_path), '--device', args.device]
+    if args.resume:
+        cmd.append('--resume')
+    log_path = work_dir / 'train_log.txt'
+    print('[train]', subprocess.list2cmdline(cmd), '\n[train] log ->', log_path, flush=True)
+    with log_path.open('a', encoding='utf-8') as log:
+        env = dict(os.environ, PYTHONIOENCODING='utf-8')
+        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding='utf-8', errors='replace', env=env)
+        try:
+            for line in proc.stdout:
+                sys.stdout.write(line)
+                log.write(line)
+                log.flush()
+            return proc.wait()
+        finally:
+            proc.stdout.close()
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait()
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

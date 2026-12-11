@@ -86,17 +86,12 @@ class Feeder(Dataset):
 
     def load_data(self):
         # Load skeleton data
-        npz_data = np.load(self.data_path)
-        if self.split == 'train':
-            self.data = self._load_x('x_train', npz_data)
-            self.label = np.where(npz_data['y_train'] > 0)[1]
-            self.sample_name = ['train_' + str(i) for i in range(len(self.data))]
-        elif self.split == 'test':
-            self.data = self._load_x('x_test', npz_data)
-            self.label = np.where(npz_data['y_test'] > 0)[1]
-            self.sample_name = ['test_' + str(i) for i in range(len(self.data))]
-        else:
+        if self.split not in ('train', 'test'):
             raise NotImplementedError('data split only supports train/test')
+        with np.load(self.data_path, allow_pickle=False) as npz_data:
+            self.data = self._load_x('x_' + self.split, npz_data)
+            self.label = np.where(npz_data['y_' + self.split] > 0)[1]
+        self.sample_name = [self.split + '_' + str(i) for i in range(len(self.data))]
         
         N, T, _ = self.data.shape
         self.data = self.data.reshape((N, T, 2, 25, 3)).transpose(0, 4, 1, 3, 2)
@@ -107,16 +102,69 @@ class Feeder(Dataset):
         else:
             raise ValueError("concepts_csv must be provided...")
         self.get_concepts_prelims()
+        self.prompts_by_part = split_prompts_by_part(self.concept_df, self.ordered_concept_dict)
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        if self.use_mmap:
+            # NumPy pickles memmaps as array contents. Reopen in each worker instead.
+            state['data'] = None
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if self.data is None and self.use_mmap:
+            with np.load(self.data_path, allow_pickle=False) as archive:
+                data = self._load_x('x_' + self.split, archive)
+            n, t, _ = data.shape
+            self.data = data.reshape(n, t, 2, 25, 3).transpose(0, 4, 1, 3, 2)
 
     def _load_x(self, key, npz_data):
-        """use_mmap: copy the array out of the .npz once into <mmap_dir>/<name>_<key>.npy, then memory-map it.
-        NTU120 x_train/x_test are ~10GB each -- too big for Colab/Kaggle RAM."""
+        """Map uncompressed NPZ members directly; cache compressed members once.
+
+        np.load(..., mmap_mode='r') cannot memory-map NPZ arrays itself.
+        Direct mapping avoids another ~20GB copy of the local NTU120 dataset.
+        """
         if not self.use_mmap:
             return npz_data[key]
-        import os, shutil, zipfile
+        import hashlib
+        import os
+        import shutil
+        import struct
+        import zipfile
+
+        with zipfile.ZipFile(self.data_path) as archive:
+            info = archive.getinfo(key + '.npy')
+            if info.compress_type == zipfile.ZIP_STORED and not info.flag_bits & 1:
+                with open(self.data_path, 'rb') as source:
+                    source.seek(info.header_offset)
+                    header = source.read(30)
+                    signature, *_, name_len, extra_len = struct.unpack('<4s5H3I2H', header)
+                    if signature != b'PK\x03\x04':
+                        raise ValueError('Invalid ZIP local header')
+                    source.seek(name_len + extra_len, 1)
+                    version = np.lib.format.read_magic(source)
+                    readers = {(1, 0): np.lib.format.read_array_header_1_0,
+                               (2, 0): np.lib.format.read_array_header_2_0}
+                    if version in readers:
+                        shape, fortran_order, dtype = readers[version](source)
+                        if dtype.hasobject:
+                            raise ValueError('Object arrays cannot be memory-mapped')
+                        offset = source.tell()
+                        member_end = info.header_offset + 30 + name_len + extra_len + info.file_size
+                        if offset + int(np.prod(shape)) * dtype.itemsize > member_end:
+                            raise ValueError(f'Truncated array: {key}')
+                        print(f'[feeder] memory-mapping {key} directly from {self.data_path}')
+                        return np.memmap(self.data_path, dtype=dtype, mode='r', offset=offset,
+                                         shape=shape, order='F' if fortran_order else 'C')
+
         d = self.mmap_dir or os.path.dirname(os.path.abspath(self.data_path))
         os.makedirs(d, exist_ok=True)
-        npy = os.path.join(d, f"{Path(self.data_path).stem}_{key}.npy")
+        source_path = Path(self.data_path).resolve()
+        stat = source_path.stat()
+        identity = f'{source_path}|{stat.st_size}|{stat.st_mtime_ns}'
+        digest = hashlib.sha256(identity.encode('utf-8')).hexdigest()[:16]
+        npy = os.path.join(d, f"{source_path.stem}_{digest}_{key}.npy")
         if not os.path.exists(npy):
             print(f"[feeder] extracting {key} -> {npy} (one-time)")
             with zipfile.ZipFile(self.data_path) as z, z.open(key + '.npy') as src, open(npy + '.tmp', 'wb') as dst:
@@ -188,7 +236,7 @@ class Feeder(Dataset):
         # Split concept vector by body part
         concept_vectors_by_part = split_vector(concept_vector, self.ordered_concept_dict)
         # get prompts by part
-        prompts_by_part = split_prompts_by_part(self.concept_df, self.ordered_concept_dict)
+        prompts_by_part = self.prompts_by_part
         
         # Process skeleton data
         data_numpy = np.array(data_numpy)
