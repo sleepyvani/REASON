@@ -16,6 +16,8 @@ from tqdm import tqdm
 import torch
 import torch.nn.functional as F
 from optim_utils import GET_OPT_SCHED
+from checkpoint_utils import atomic_save, capture_rng_state, restore_rng_state, load_latest
+from progress_utils import save_progress
 
 import wandb
 from torchmetrics import Accuracy
@@ -43,6 +45,14 @@ def init_seed(seed):
     random.seed(seed)
     torch.backends.cudnn.deterministic = False
     torch.backends.cudnn.benchmark = True
+
+
+def seed_worker(worker_id):
+    # A module-level function is picklable by Windows spawn. Do not initialize CUDA in workers.
+    seed = torch.initial_seed() % (2**32)
+    np.random.seed(seed)
+    random.seed(seed)
+    torch.set_num_threads(1)
 
 
 class Trainer:
@@ -76,7 +86,7 @@ class Trainer:
             num_workers=self.args['num_worker'],
             drop_last=True,
             collate_fn=custom_collate_fn,
-            worker_init_fn=lambda _: init_seed(self.args.get('seed', 1)),
+            worker_init_fn=seed_worker,
             pin_memory=True,
             persistent_workers=True if self.args['num_worker'] > 0 else False
         )
@@ -87,7 +97,7 @@ class Trainer:
             num_workers=self.args['num_worker'],
             drop_last=False,
             collate_fn=custom_collate_fn,
-            worker_init_fn=lambda _: init_seed(self.args.get('seed', 1)),
+            worker_init_fn=seed_worker,
             pin_memory=True,
             persistent_workers=True if self.args['num_worker'] > 0 else False
         )
@@ -157,7 +167,9 @@ class Trainer:
         self.optimizer, self.scheduler = opt_sched.optimizer, opt_sched.scheduler
         
         # mixed precision scaler
-        self.scaler = torch.cuda.amp.GradScaler(enabled=self.args.get('use_amp', True))
+        self.use_amp = self.device.type == 'cuda' and self.args.get('use_amp', True)
+        self.amp_dtype = torch.bfloat16 if self.args.get('amp_dtype', 'bfloat16') == 'bfloat16' and torch.cuda.is_bf16_supported() else torch.float16
+        self.scaler = torch.amp.GradScaler('cuda', enabled=self.use_amp and self.amp_dtype == torch.float16)
 
         # metrics
         self.init_metrics()
@@ -273,8 +285,8 @@ class Trainer:
         )
         
         for step, (batch_data, batch_label, batch_concept_vecs, batch_prompts) in pbar:
-            batch_data = batch_data.to(self.device)
-            batch_label = batch_label.to(self.device)
+            batch_data = batch_data.to(self.device, non_blocking=True)
+            batch_label = batch_label.to(self.device, non_blocking=True)
             s_trgt = batch_concept_vecs['full_body'].to(self.device)
             t_trgt = batch_concept_vecs['temporal'].to(self.device)
 
@@ -283,7 +295,7 @@ class Trainer:
                 
             self.optimizer.zero_grad()
             
-            with torch.cuda.amp.autocast(enabled=self.args.get('use_amp', True)):
+            with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.use_amp):
                 # Model returns: (action_logits, spatial_probs, temporal_probs, loss_dict)
                 y_pred, s_probs, t_probs, loss_dict = self.model(
                     batch_data, batch_label, batch_concept_vecs, batch_prompts,
@@ -467,12 +479,12 @@ class Trainer:
         )
         
         for batch_data, batch_label, batch_concept_vecs, batch_prompts in pbar:
-            batch_data = batch_data.to(self.device)
-            batch_label = batch_label.to(self.device)
+            batch_data = batch_data.to(self.device, non_blocking=True)
+            batch_label = batch_label.to(self.device, non_blocking=True)
             s_trgt = batch_concept_vecs['full_body'].to(self.device)
             t_trgt = batch_concept_vecs['temporal'].to(self.device)
 
-            with torch.cuda.amp.autocast(enabled=self.args.get('use_amp', True)):
+            with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.use_amp):
                 with torch.inference_mode():
                     # Model returns: (action_logits, spatial_probs, temporal_probs, loss_dict)
                     y_pred, s_probs, t_probs, _ = self.model(
@@ -547,25 +559,37 @@ class Trainer:
                 'epoch': epoch
             }) # , step=epoch * len(self.data_loader['train'])
 
+        self.last_eval_metrics = {
+            'action_top1_pct': action_top1, 'action_top5_pct': action_top5,
+            'spatial_accuracy_pct': spatial_acc, 'temporal_accuracy_pct': temporal_acc,
+            'spatial_exact_match_pct': spatial_exact, 'temporal_exact_match_pct': temporal_exact,
+            'concept_exact_match_pct': overall_exact,
+        }
         return action_top1, overall_exact
 
     def save_checkpoint(self, epoch, is_best=False, periodic=True):
-        """Save model checkpoint."""
+        """Save every completed epoch, with full resume state in every file."""
+        state = {
+            'format_version': 2, 'epoch': epoch,
+            'model_state': self.model.state_dict(),
+            'optimizer_state': self.optimizer.state_dict(),
+            'scheduler_state': self.scheduler.state_dict(),
+            'scaler_state': self.scaler.state_dict(),
+            'best_acc': self.best_acc, 'best_epoch': self.best_epoch,
+            'current_exact': self.current_exact,
+            'config': self.args, 'rng_state': capture_rng_state(),
+            'steps_per_epoch': self.steps_per_epoch,
+            'eval_metrics': getattr(self, 'last_eval_metrics', None),
+        }
+        # Save recovery state first, even when evaluation/periodic saves are disabled.
+        atomic_save(state, self.work_dir / 'last.pth', backup=not getattr(self, '_preserve_backup', False))
+        self._preserve_backup = False
         if periodic:
-            torch.save({'epoch': epoch, 'model_state': self.model.state_dict()},
-                       self.work_dir / f"checkpoint_epoch_{epoch}.pth")
-        
+            atomic_save(state, self.work_dir / f'checkpoint_epoch_{epoch}.pth')
         if is_best:
-            best_path = self.work_dir / "best_model.pth"
-            torch.save({
-                'epoch': epoch,
-                'model_state': self.model.state_dict(),
-                # 'optimizer_state': self.optimizer.state_dict(),
-                # 'scheduler_state': self.scheduler.state_dict(),
-                'best_acc': self.best_acc,
-                'best_epoch': self.best_epoch
-            }, best_path)
-            print(f"✅ New best model saved! Accuracy: {self.best_acc:.2f}%\n")
+            atomic_save(state, self.work_dir / 'best_model.pth')
+            print(f"New best model saved! Accuracy: {self.best_acc:.2f}%")
+        print(f"[checkpoint] Completed epoch {epoch + 1}: last.pth saved (full training state)")
 
     def train(self):
         """Complete training loop."""
@@ -575,9 +599,10 @@ class Trainer:
         
         start_epoch = int(self.args.get('start_epoch', 0))
         num_epochs = int(self.args.get('num_epoch', 110))
-        last_path = self.work_dir / "last.pth"
-        if self.resume and last_path.exists():  # survive Colab/Kaggle disconnects
-            ck = torch.load(last_path, map_location=self.device, weights_only=False)
+        ck, resume_path = load_latest(self.work_dir) if self.resume else (None, None)
+        if ck is not None:
+            # After fallback, do not overwrite a good backup with the damaged last.pth.
+            self._preserve_backup = resume_path.name != 'last.pth'
             self.model.load_state_dict(ck['model_state'])
             self.optimizer.load_state_dict(ck['optimizer_state'])
             base = self.scheduler.base_scheduler
@@ -586,10 +611,12 @@ class Trainer:
             else:  # num_epoch/batch size changed (e.g. extending 20 -> 40 epochs): keep new schedule, jump to position
                 base.last_epoch = (ck['epoch'] + 1) * self.steps_per_epoch
                 print("⚠️  schedule length changed since last run -> LR schedule re-planned for the new num_epoch")
-            self.scaler.load_state_dict(ck['scaler_state'])
+            if ck.get('scaler_state'):
+                self.scaler.load_state_dict(ck['scaler_state'])
+            restore_rng_state(ck.get('rng_state'))
             self.best_acc, self.best_epoch, self.current_exact = ck['best_acc'], ck['best_epoch'], ck['current_exact']
             start_epoch = ck['epoch'] + 1
-            print(f"🔁 Resumed from {last_path} -> continuing at epoch {start_epoch}")
+            print(f"🔁 Resumed from {resume_path} -> continuing at epoch {start_epoch}")
 
         for epoch in range(start_epoch, num_epochs):
             t0 = time.time()
@@ -598,7 +625,10 @@ class Trainer:
             train_loss, train_acc = self.train_epoch(epoch)
             
             # Evaluation
-            if (epoch + 1) % int(self.args.get('eval_interval', 1)) == 0:
+            is_best = False
+            evaluated = ((epoch + 1) % int(self.args.get('eval_interval', 1)) == 0
+                         or (epoch + 1) % 10 == 0 or epoch + 1 == num_epochs)
+            if evaluated:
                 action_acc, overall_exact = self.evaluate(epoch, split='test')
                 
                 is_best = action_acc > self.best_acc
@@ -607,17 +637,12 @@ class Trainer:
                     self.best_epoch = epoch
                     self.current_exact = overall_exact
                 
-                interval = int(self.args.get('save_interval', 2))
-                periodic = interval > 0 and (epoch + 1) % interval == 0
-                if periodic or is_best:
-                    self.save_checkpoint(epoch, is_best=is_best, periodic=periodic)
-            torch.save({'epoch': epoch, 'model_state': self.model.state_dict(),
-                        'optimizer_state': self.optimizer.state_dict(),
-                        'scheduler_state': self.scheduler.state_dict(),
-                        'scaler_state': self.scaler.state_dict(), 'best_acc': self.best_acc,
-                        'best_epoch': self.best_epoch, 'current_exact': self.current_exact},
-                       self.work_dir / "last.pth.tmp")
-            os.replace(self.work_dir / "last.pth.tmp", last_path)  # atomic: a disconnect mid-write can't corrupt it
+            interval = int(self.args.get('save_interval', 2))
+            periodic = interval > 0 and (epoch + 1) % interval == 0
+            self.save_checkpoint(epoch, is_best=is_best, periodic=periodic)
+            if evaluated:
+                save_progress(self.work_dir, epoch + 1, num_epochs, self.last_eval_metrics,
+                              self.num_spatial, self.num_temporal)
 
             t1 = time.time()
             print(f"⏱️  Epoch {epoch} done in {t1 - t0:.1f}s. Best Action Acc {self.best_acc:.2f}%  concept acc. ({self.current_exact:.2f}%) (epoch {self.best_epoch})\n")

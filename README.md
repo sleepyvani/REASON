@@ -77,8 +77,6 @@ conda activate reason
 # Install dependencies
 pip install -r requirements.txt
 
-# Install torchlight
-pip install -e torchlight
 ```
 
 ### Required Packages
@@ -131,7 +129,72 @@ data/
         └── ...
 ```
 
-### Generate Processed Data
+### Use data already on this machine (Windows)
+
+The local dataset is available at `D:\KLTN_Huy\data\ntu120`, and the Conda
+environment `reason` already has CUDA-enabled PyTorch. Open `local_train.ipynb`
+with that environment's Python kernel, or run these commands from this repository:
+
+```powershell
+conda activate reason
+python run_ntu120.py --data-dir D:/KLTN_Huy/data/ntu120 --check-only
+python run_ntu120.py --data-dir D:/KLTN_Huy/data/ntu120 --split xset --stream joint_vel --epochs 100 --batch-size 128 --gcn-lr 1e-3 --resume
+```
+
+Use `--split xsub` for `NTU120_CSub.npz`. Only the selected split's NPZ is required.
+To run all four streams for both splits sequentially (100 epochs each):
+
+```powershell
+python run_all_ntu120.py --data-dir D:/KLTN_Huy/data/ntu120
+```
+
+Queue status is saved in `work_dir/ntu120/all_runs_status.json`. Each experiment
+keeps its own log/checkpoints. Re-running the queue skips completed experiments
+and resumes partial ones; the queue stops if an experiment fails.
+
+You can also set `REASON_DATA_DIR` or pass `--data-path` for an explicit NPZ file.
+The launcher uses existing local data and skips raw checks and preprocessing.
+It does not mount Drive, clone the repository, or download datasets.
+
+Uncompressed NPZ arrays are memory-mapped directly from the source file; compressed
+arrays are extracted once to `data/cache` (change with `--mmap-dir`). The source
+dataset is opened read-only. Data-loader workers default to four, with memory maps reopened per worker on Windows.
+Use `--num-workers 0` to disable worker processes; `--batch-size` defaults to 128.
+AMP uses BF16 on supported GPUs (including RTX 5090) to avoid FP16 overflow;
+`amp_dtype: float16` selects FP16 explicitly.
+Logs, the effective `local_config.yaml`, and checkpoints are saved under
+`work_dir/ntu120/<split>/<stream>`. `--check-only` checks array headers/configuration
+without loading the skeleton arrays or creating output files.
+
+At the end of every completed epoch, `last.pth` saves model, optimizer, scheduler,
+AMP scaler, metrics, effective config, and Python/NumPy/PyTorch/CUDA RNG states.
+`last_previous.pth` keeps the preceding saved epoch. Best and periodic checkpoints
+also contain full training state. Files are flushed to disk and replaced atomically.
+With `--resume`, loading falls back to the previous or periodic checkpoint if the
+latest file is corrupt. Training restarts from the next epoch after the saved one;
+work inside an unfinished epoch must be repeated. Worker RNG streams are recreated
+on resume, so identical sample augmentation sequences are not guaranteed.
+
+To continue after an interruption:
+
+```powershell
+python main.py --config work_dir/ntu120/xset/joint_vel/local_config.yaml --resume
+```
+
+The authors' Hyper-GCN and CLIP-LoRA checkpoints are absent from this checkout,
+so the encoder starts from scratch and LoRA starts fresh. The command above
+explicitly uses `--gcn-lr 1e-3` for that setting; the original default remains
+`1e-5`. Base CLIP weights are already cached at
+`C:\Users\ADMIN\.cache\clip\ViT-B-32.pt`; on another machine CLIP may download
+its base weights if that cache is missing.
+
+Run the local-data regression checks with:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+### Generate Processed Data (only if no processed NPZ is available)
 
 **For NTU RGB+D 60:**
 

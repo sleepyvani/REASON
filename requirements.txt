@@ -6,6 +6,7 @@ numpy
 pandas
 PyYAML
 tqdm
+psutil
 wandb
 transformers
 timm
